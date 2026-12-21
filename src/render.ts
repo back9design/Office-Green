@@ -315,6 +315,7 @@ export function drawCameraOverlay(
     gateY1?: number
     gateY2?: number
     ball?: { x: number; y: number; radius: number } | null
+    trail?: { x: number; y: number }[]
     message?: string
   },
 ): void {
@@ -370,6 +371,23 @@ export function drawCameraOverlay(
     ctx.fillStyle = '#7CFFB2'
     ctx.font = '600 13px sans-serif'
     ctx.fillText('Launch Gate', 20, options.gateY2 - 8)
+  }
+
+  if (options.trail && options.trail.length > 1) {
+    ctx.strokeStyle = 'rgba(124,255,178,0.9)'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    options.trail.forEach((pt, i) => {
+      if (i === 0) ctx.moveTo(pt.x, pt.y)
+      else ctx.lineTo(pt.x, pt.y)
+    })
+    ctx.stroke()
+    ctx.fillStyle = 'rgba(124,255,178,0.85)'
+    options.trail.forEach((pt) => {
+      ctx.beginPath()
+      ctx.arc(pt.x, pt.y, 2.4, 0, Math.PI * 2)
+      ctx.fill()
+    })
   }
 
   if (options.ball) {

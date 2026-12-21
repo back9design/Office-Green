@@ -75,6 +75,7 @@ export const PREFERRED_CAMERA: MediaStreamConstraints = {
     facingMode: { ideal: 'environment' },
     width: { ideal: 1280 },
     height: { ideal: 720 },
+    frameRate: { ideal: 60 },
   },
   audio: false,
 }

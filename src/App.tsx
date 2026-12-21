@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import {
+  BALL_RADIUS_FT,
   CLOCK_POSITIONS,
   CUSTOM_DISTANCE_DEFAULT,
   CUSTOM_DISTANCE_MAX,
@@ -11,6 +12,7 @@ import {
   LAG_MIN_FT,
   REFERENCE_OBJECTS,
 } from './constants'
+import { coverMapping, overlayBoxToVideo, overlayToVideo, videoToOverlay } from './coords'
 import {
   attachStream,
   diagnoseCameraError,
@@ -35,10 +37,12 @@ import {
 } from './physics'
 import { drawCameraOverlay, renderGreen } from './render'
 import {
+  captureBaselineLuma,
   createTracker,
   defaultGate,
   detectWhiteBall,
   updateTracker,
+  type FrameLuma,
   type GateConfig,
   type LaunchTracker,
 } from './tracking'
@@ -55,6 +59,13 @@ import type {
   SlopeDir,
   ViewMode,
 } from './types'
+
+function pointInOverlayBox(
+  p: Point,
+  box: { x: number; y: number; w: number; h: number },
+): boolean {
+  return p.x >= box.x && p.x <= box.x + box.w && p.y >= box.y && p.y <= box.y + box.h
+}
 
 function clockStart(index: number, holeY: number): Point {
   const angle = CLOCK_POSITIONS[index % CLOCK_POSITIONS.length]
@@ -115,6 +126,9 @@ export default function App() {
   const trailRef = useRef<Point[]>([])
   const trackerRef = useRef<LaunchTracker>(createTracker())
   const gateRef = useRef<GateConfig | null>(null)
+  const baselineRef = useRef<FrameLuma | null>(null)
+  const lastOverlayBallRef = useRef<{ x: number; y: number } | null>(null)
+  const stillFramesRef = useRef(0)
   const dragRef = useRef<{ x: number; y: number; t: number } | null>(null)
   const handleDragRef = useRef<number>(-1)
   const holeYRef = useRef(6)
@@ -194,6 +208,9 @@ export default function App() {
     }
     trailRef.current = [{ x: startRef.current.x, y: startRef.current.y }]
     trackerRef.current = createTracker()
+    baselineRef.current = null
+    lastOverlayBallRef.current = null
+    stillFramesRef.current = 0
     if (resultTimer.current) {
       window.clearTimeout(resultTimer.current)
       resultTimer.current = null
@@ -400,22 +417,33 @@ export default function App() {
         if (ctx && showCamera) {
           const work = workRef.current
           let detection = null
+          const videoWidth = video.videoWidth || rect.width
+          const videoHeight = video.videoHeight || rect.height
+          const map = coverMapping(videoWidth, videoHeight, rect.width, rect.height)
+          const overlayGate = defaultGate(rect.width, rect.height, pxPerFtRef.current ?? 180)
           if (work && video.readyState >= 2) {
+            const overlayRadius =
+              pxPerFtRef.current != null ? pxPerFtRef.current * BALL_RADIUS_FT : undefined
             const expected =
-              pxPerFtRef.current != null ? (pxPerFtRef.current * (1.68 / 12)) / 2 : undefined
-            detection = detectWhiteBall(
-              video,
-              video.videoWidth || rect.width,
-              video.videoHeight || rect.height,
-              work,
-              expected,
-            )
+              overlayRadius != null ? overlayRadius / Math.max(0.0001, map.scale) : undefined
+            const lastVideo = lastOverlayBallRef.current
+              ? overlayToVideo(lastOverlayBallRef.current.x, lastOverlayBallRef.current.y, map)
+              : null
+            detection = detectWhiteBall(video, videoWidth, videoHeight, work, {
+              expectedRadiusPx: expected,
+              allowStreak: cameraPhaseRef.current === 'tracking',
+              armed: cameraPhaseRef.current === 'tracking',
+              baseline: cameraPhaseRef.current === 'tracking' ? baselineRef.current : null,
+              startBox: overlayBoxToVideo(overlayGate.startBox, map),
+              lastDetection: lastVideo,
+            })
             if (detection && video.videoWidth) {
+              const mapped = videoToOverlay(detection.x, detection.y, map)
               detection = {
                 ...detection,
-                x: (detection.x / video.videoWidth) * rect.width,
-                y: (detection.y / video.videoHeight) * rect.height,
-                radius: (detection.radius / video.videoWidth) * rect.width,
+                x: mapped.x,
+                y: mapped.y,
+                radius: detection.radius * map.scale,
               }
             }
           }
@@ -425,14 +453,48 @@ export default function App() {
             pxPerFtRef.current &&
             ballRef.current.phase === 'ready'
           ) {
-            const gate = defaultGate(rect.width, rect.height, pxPerFtRef.current)
+            const gate = overlayGate
             gateRef.current = gate
-            const updated = updateTracker(trackerRef.current, detection, now, gate)
+            const before = trackerRef.current
+            const updated = updateTracker(before, detection, now, gate)
             trackerRef.current = updated.tracker
             if (updated.launch) {
               startRoll(updated.launch.speedFps, updated.launch.angleDeg)
               setCameraPhase('result')
+            } else if (
+              (before.exitSamples.length > 0 || before.crossed1) &&
+              !updated.tracker.inStart &&
+              updated.tracker.exitSamples.length === 0 &&
+              !updated.tracker.crossed1
+            ) {
+              setStatus('Camera reset')
             }
+          }
+
+          if (detection) {
+            const prev = lastOverlayBallRef.current
+            const moved = prev ? Math.hypot(detection.x - prev.x, detection.y - prev.y) : 0
+            lastOverlayBallRef.current = { x: detection.x, y: detection.y }
+            const inStart = pointInOverlayBox(detection, overlayGate.startBox)
+            if (
+              inStart &&
+              moved < 3.5 &&
+              (cameraPhaseRef.current === 'place-ball' || cameraPhaseRef.current === 'tracking')
+            ) {
+              stillFramesRef.current += 1
+              if (
+                stillFramesRef.current >= 8 &&
+                work &&
+                video.readyState >= 2 &&
+                (!baselineRef.current || stillFramesRef.current === 8)
+              ) {
+                baselineRef.current = captureBaselineLuma(video, videoWidth, videoHeight, work)
+              }
+            } else if (!inStart) {
+              stillFramesRef.current = 0
+            }
+          } else {
+            stillFramesRef.current = 0
           }
 
           const object = getReference(refId)
@@ -441,17 +503,17 @@ export default function App() {
             kind: cameraPhaseRef.current === 'calibrate' ? object.kind : undefined,
             startBox:
               cameraPhaseRef.current === 'place-ball' || cameraPhaseRef.current === 'tracking'
-                ? defaultGate(rect.width, rect.height, pxPerFtRef.current ?? 180).startBox
+                ? overlayGate.startBox
                 : undefined,
             gateY1:
-              cameraPhaseRef.current === 'tracking'
-                ? defaultGate(rect.width, rect.height, pxPerFtRef.current ?? 180).gateY1
-                : undefined,
+              cameraPhaseRef.current === 'tracking' ? overlayGate.gateY1 : undefined,
             gateY2:
-              cameraPhaseRef.current === 'tracking'
-                ? defaultGate(rect.width, rect.height, pxPerFtRef.current ?? 180).gateY2
-                : undefined,
+              cameraPhaseRef.current === 'tracking' ? overlayGate.gateY2 : undefined,
             ball: detection,
+            trail:
+              cameraPhaseRef.current === 'tracking'
+                ? trackerRef.current.history.map((pt) => ({ x: pt.x, y: pt.y }))
+                : undefined,
             message:
               cameraPhaseRef.current === 'calibrate'
                 ? 'Drag handles onto the reference object'
@@ -465,17 +527,10 @@ export default function App() {
             detection &&
             gateRef.current === null
           ) {
-            const gate = defaultGate(rect.width, rect.height, pxPerFtRef.current ?? 180)
-            gateRef.current = gate
+            gateRef.current = overlayGate
           }
           if (cameraPhaseRef.current === 'place-ball' && detection && pxPerFtRef.current) {
-            const gate = defaultGate(rect.width, rect.height, pxPerFtRef.current)
-            if (
-              detection.x >= gate.startBox.x &&
-              detection.x <= gate.startBox.x + gate.startBox.w &&
-              detection.y >= gate.startBox.y &&
-              detection.y <= gate.startBox.y + gate.startBox.h
-            ) {
+            if (pointInOverlayBox(detection, overlayGate.startBox)) {
               setCameraPhase('tracking')
               setStatus('Camera reset')
             }
